@@ -1,0 +1,54 @@
+name: Build Windows (stale PID fix)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fix/windows-stale-pid
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v3
+        with:
+          version: 8
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download Warframe-Exporter-CLI
+        shell: bash
+        run: |
+          mkdir -p src-tauri/data/bin
+          curl -L "https://github.com/Puxtril/Warframe-Exporter/releases/download/v2.14/Warframe-Exporter-CLI_Windows.exe" \
+            -o src-tauri/data/bin/Warframe-Exporter-CLI.exe
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      # Build the NSIS installer only. Updater artifacts are turned off because
+      # they need the upstream project's private signing key.
+      - name: Build installer
+        shell: bash
+        run: |
+          pnpm exec tauri build --bundles nsis \
+            --config '{"bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: cephalon-kronos-windows-fix
+          path: src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error

@@ -614,15 +614,23 @@ fn pid_is_alive(pid: u32) -> bool {
     type HANDLE = *mut std::ffi::c_void;
     type DWORD = u32;
     type BOOL = i32;
-    const PROCESS_QUERY_INFORMATION: DWORD = 0x0400;
+    const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
+    const STILL_ACTIVE: DWORD = 259;
     extern "system" {
         fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
+        fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
         fn CloseHandle(hObject: HANDLE) -> BOOL;
     }
-    let h = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid) };
+    // FIX: OpenProcess alone also succeeds for a process that has already
+    // exited, as long as any other program (Steam, the launcher, anti-virus)
+    // still holds a handle to it. That kept a dead Warframe PID cached forever.
+    // Check the exit code so only a running process counts as alive.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if h.is_null() { return false; }
+    let mut code: DWORD = 0;
+    let ok = unsafe { GetExitCodeProcess(h, &mut code) };
     unsafe { CloseHandle(h); }
-    true
+    ok != 0 && code == STILL_ACTIVE
 }
 
 #[cfg(target_os = "macos")]
@@ -812,6 +820,9 @@ pub fn spawn_memory_watcher(app: AppHandle) -> Result<LogScannerHandle, String> 
         let mut had_pid = false;
         let mut discovery_attempts = 0u32;
         let mut last_pid_for_discovery: u32 = 0;
+        // Consecutive steady-state read failures. Used to detect a stale
+        // PID/VA on every platform (Windows never returns "open_mem_failed").
+        let mut consecutive_read_errors: u32 = 0;
 
         // Try local cache first (fast - avoids full anonymous region walk).
         let mut offsets = match crate::mem_reader::load_offset_cache() {
@@ -959,15 +970,35 @@ pub fn spawn_memory_watcher(app: AppHandle) -> Result<LogScannerHandle, String> 
                 // next iteration re-scans /proc and re-discovers the buffer.
                 // also reset ever_hooked so the status goes back to "active"
                 // (green) once re-validation succeeds.
-                if e == "open_mem_failed" {
+                //
+                // FIX: the original check only matched "open_mem_failed",
+                // which is the Linux error tag. On Windows read_process_memory
+                // returns "open_process_failed" or "read_failed", so a stale
+                // PID/VA (game restarted, or the first short-lived
+                // Warframe.x64.exe exited during launch) looped on
+                // "read_failed" forever. Reset immediately on open failures,
+                // and after a few consecutive read failures for anything else.
+                consecutive_read_errors += 1;
+                let open_failed = e == "open_mem_failed" || e == "open_process_failed";
+                if open_failed || consecutive_read_errors >= 4 {
+                    crate::logger::log_to_disk(&app_inner,
+                        "[MEMORY WATCHER] Stale process/buffer detected, re-discovering...");
                     validated = false;
                     ever_hooked = false;
+                    discovery_attempts = 0;
+                    last_pid_for_discovery = 0;
+                    offsets.buffer_va = 0;
+                    consecutive_read_errors = 0;
+                    prev.clear();
+                    seen_set.clear();
+                    seen_count = 0;
                     crate::overlay_utils::stop_focus_watcher();
                     clear_pid_cache();
                 }
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 continue;
             }
+            consecutive_read_errors = 0;
 
             // ── Parse lines with hash dedup ────────────────────────────────
             // The ring buffer is circular: new lines overwrite old content at
